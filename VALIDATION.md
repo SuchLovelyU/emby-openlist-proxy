@@ -1,0 +1,71 @@
+# 交付验证记录
+
+日期：2026-12-05；环境：本机 Docker Desktop Linux daemon 29.4.2，linux/amd64。未访问、修改或部署用户现有服务器。
+
+## 已执行
+
+| 检查 | 实际结果 | 范围 |
+|---|---|---|
+| 默认自动化测试 | **79 passed, 9 skipped** | 78 个单元/ASGI/安全用例 + 1 个真实本地 HTTP Range/302 传输用例；9 个需专用 Emby 的用例默认跳过 |
+| 真实隔离 Emby 集成测试 | **9 passed** | 官方镜像 Emby 4.9.1.80；真实登录、普通用户、权限、Sessions、Items、PlaybackInfo、撤销；OpenList/CDN 仅合成响应 |
+| 原文件 GET/HEAD | 通过 | 授权后 302、空正文、no-store；失败无 Location；HEAD 失败无正文 |
+| 原 sign 不参与取链 | 通过 | 合成 STRM `sign=EXPIRED`；API 收到的是解码后的纯文件路径；服务未请求旧 URL |
+| 真实客户端 302 后 Range | 通过，限定本地合成源 | 独立 HTTP 服务实际返回 206；httpx 客户端跟随 302，保留 Range，验证 0 与 65536 两处各 4 字节及 Content-Range，确认原 Token 查询未出现在源站请求。此单项测试注入 localhost HTTP URL，仅为传输夹具，不修改生产 HTTPS/公网限制 |
+| Nginx 片段 | `nginx -t` 成功 | 独立 nginx:stable-alpine 容器，测试配置包含交付片段；没有 reload 用户 Nginx |
+| Compose | `config --no-env-resolution --quiet` 成功 | 使用 .env.example 校验结构，不含真实密钥 |
+| 生产镜像构建 | 成功 | 固定 Python 基础镜像 digest 和完整生产依赖锁 |
+| 缺少必填配置 | 启动失败，exit 1 | 只输出固定中文提示与框架启动堆栈，不输出配置值 |
+| 安全运行选项 | 通过 | UID/GID 10001、read_only=true、cap_drop ALL、no-new-privileges、128 MiB、init、只绑定宿主机 127.0.0.1 |
+| 健康检查 | HTTP 200 / healthy | `/healthz` 不访问外部服务；签发开关关闭也正常返回存活 |
+| SIGTERM 正常关闭 | 完成 | 日志确认 `Application shutdown complete`；无超时强杀。此固定 Uvicorn 版本结束后回传 SIGTERM，容器 exit 143，不误报为 exit 0 |
+
+真实鉴权测试证明的关键差异：
+
+- 不可见媒体：同一 Token 的 `/Items?Ids=...&Recursive=true` 返回空 Items；PlaybackInfo 却能返回该媒体源。因此代码必须保留独立资源查询。
+- 禁止播放：用户可见媒体、PlaybackInfo 仍可能有源；本服务读取明确的 EnableMediaPlayback=false 后拒绝，不向 OpenList 请求。
+- 跨用户遥控：可以看见其他用户 Sessions；代码不能按客户端 DeviceId 过滤后认定身份，必须拒绝歧义、管理员及跨用户遥控。
+- 相同 Token 在第一次请求成功后，经真实 `POST /Sessions/Logout` 撤销，下一次代理请求立即被拒绝，OpenList 调用次数没有增加。
+- 真实 STRM：item.Path 是本地 `.strm`；MediaSources[].Path 为其远程 URL。可选本地映射分支另有 Linux 文件和符号链接测试。
+
+## 实际资源测量
+
+最终生产镜像：`emby-openlist-redirect:local`
+
+```text
+Image ID:
+sha256:e3d907b4701a61070da57088da7bcbe9cc0ef4f8849810b2d1dbdc077670cb4b
+
+docker image inspect .Size: 49,208,479 bytes
+Docker Desktop image ls CONTENT SIZE: 49.2 MB
+Docker Desktop image ls DISK USAGE:   203 MB
+
+最终非 root / 只读 / init 容器启动后、健康检查后的 docker stats:
+38.71 MiB / 128 MiB，2 PIDs
+```
+
+CONTENT SIZE 和 DISK USAGE 是此 Docker Desktop/containerd 的不同统计口径；不能把 49.2 MB 说成部署所需的完整磁盘空间。内存只是一次空闲样本，不能代表高并发峰值、长期稳定值或所有 Linux 宿主机。早期容器样本约 56 MiB，配置和内核记账会影响数值。没有编造峰值吞吐或长期压测结果。
+
+复测命令：
+
+```bash
+docker image ls emby-openlist-redirect:local
+docker image inspect emby-openlist-redirect:local --format '{{.Size}}'
+docker stats --no-stream
+docker compose exec redirect id
+```
+
+测试依赖出现两条上游 DeprecationWarning：FastAPI telemetry 的 OpenTelemetry logs API，以及 Starlette TestClient 对 httpx 的兼容提示。测试通过，没有隐藏这些警告；生产依赖和测试依赖均已完整锁定。未将迁移到其他客户端包作为额外未验证变更。
+
+## 未完成，不能宣称通过
+
+- 用户实际 Emby 版本、定制版/插件、所有账户和全局网络访问策略；目前只列出实测 4.9.1.80，其他版本拒绝。
+- 实际 OpenList 实例、实际 QuarkTV 挂载与当前 raw_url；未使用用户 OpenList/夸克凭证。
+- 实际 Cookie/Referer/UA/IP 绑定条件、直链有效期，以及驱动更新后的兼容性。
+- Quark/CDN 的真实 TLS/CORS、真实 Range、长时间播放、实际客户端拖动及过期后的恢复。
+- 用户 Nginx 的已有 location 顺序、^~、安全规则、HTTPS/WebSocket/登录/海报/进度和流量观测。
+- 实际过期 Token：已验证无效 Token 和原生 Token 撤销；错误状态分支覆盖过期响应，但没有构造某种额外认证插件的过期 Token。
+- 多架构构建、持续压力测试和长时间内存稳定性。
+
+README 提供真实环境验收步骤与单字节 Range 工具。默认 `EMBY_AUTH_VERIFIED_VERSION` 为空、`OPENLIST_DIRECT_VERIFIED=false`，这些未验证情况不会默认放行。302 只说明限定检查成功并签发地址，不是完整播放验收。
+
+测试容器在交付前停止并清理；本地构建镜像保留，方便审查和复测。没有上传镜像仓库。

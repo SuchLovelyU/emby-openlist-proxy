@@ -1,0 +1,20 @@
+# 仅用于隔离测试，绝不使用现有 Emby 配置目录。
+services:
+  emby-audit:
+    image: emby/embyserver:4.9.1.80@sha256:22298eefb428abe3961d1938fc30213c9b8ad260405bbada924a3e23a1be2499
+    hostname: redirect-emby-audit
+    volumes:
+      - ./fixtures/audit:/media/audit:ro
+      - ./fixtures/hidden:/media/hidden:ro
+    tmpfs:
+      - /config:size=256m
+    ports:
+      - "127.0.0.1:28096:8096"
+  runner:
+    build:
+      context: ..
+      target: test
+    environment:
+      LIVE_EMBY_URL: http://emby-audit:8096/emby
+      LIVE_EMBY_DISPOSABLE: "YES"
+    command: ["python", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_emby_live.py"]

@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+.git
+__pycache__
+.pytest_cache
+*.pyc
+work
+*.log
