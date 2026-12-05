@@ -1,5 +1,6 @@
 """Fail-closed redirect service. Never forwards video or caches authorization."""
 import asyncio
+import hmac
 import ipaddress
 import json
 import logging
@@ -202,10 +203,12 @@ class Service:
     def __init__(self, settings, client):
         self.s, self.client = settings, client
 
-    async def api(self, method, base, endpoint, token, *, params=None, body=None):
+    async def api(self, method, base, endpoint, token, *, params=None, body=None, forbidden_is_none=False):
         try:
             headers = {"X-Emby-Token": token} if base == self.s.emby else {"Authorization": token}
             async with self.client.stream(method, base + endpoint, params=params, json=body, headers=headers) as response:
+                if response.status_code == 403 and forbidden_is_none:
+                    return None
                 if response.status_code in (401, 403):
                     raise Denied("upstream_denied", 403)
                 if response.status_code != 200:
@@ -224,6 +227,62 @@ class Service:
         except (httpx.HTTPError, ValueError, UnicodeError):
             raise Denied("upstream_invalid_response", 502) from None
 
+    @staticmethod
+    def complete_records(result):
+        # Both identity endpoints are bounded. Never infer uniqueness from a
+        # truncated page or from an undocumented/malformed response shape.
+        if not isinstance(result, dict):
+            raise Denied("administrator_identity_unavailable")
+        rows, total = result.get("Items"), result.get("TotalRecordCount")
+        if (not isinstance(rows, list) or type(total) is not int or not 0 <= total <= 256
+                or len(rows) != total or any(not isinstance(x, dict) for x in rows)):
+            raise Denied("administrator_identity_unavailable")
+        return rows
+
+    async def identity(self, token, device):
+        # This is the CALLER's token, never a configured administrator key.
+        # Emby's Auth/Keys endpoint requires administrator authentication.
+        keys = await self.api("GET", self.s.emby, "/Auth/Keys", token,
+                              params={"StartIndex": 0, "Limit": 256}, forbidden_is_none=True)
+        if keys is not None:
+            records = self.complete_records(keys)
+            for record in records:
+                access = record.get("AccessToken")
+                if not isinstance(access, str) or not access or not access.isascii():
+                    raise Denied("administrator_identity_unavailable")
+                if hmac.compare_digest(access, token):
+                    raise Denied("service_key_not_user_token")
+            # Auth/Keys is an administrator-only capability proof, but service
+            # API keys have that capability too. The complete key list above
+            # excludes those. A complete user list with EXACTLY ONE admin then
+            # identifies the native admin user without trusting Session/UserId.
+            # A second authenticated request also rejects a key revoked during
+            # the first capability/list request. No identity result is cached.
+            result = await self.api("GET", self.s.emby, "/Users/Query", token,
+                                    params={"StartIndex": 0, "Limit": 256})
+            users = self.complete_records(result)
+            if not users or any(not isinstance(x.get("Policy"), dict)
+                                or type(x["Policy"].get("IsAdministrator")) is not bool
+                                or not isinstance(x.get("Id"), str) or not ID.fullmatch(x["Id"])
+                                for x in users):
+                raise Denied("administrator_identity_unavailable")
+            admins = [x["Id"] for x in users if x["Policy"]["IsAdministrator"]]
+            if len(admins) != 1:
+                raise Denied("administrator_identity_ambiguous")
+            return admins[0], True
+
+        # An explicit 403 from the admin-only endpoint takes the ordinary-user
+        # path. Invalid tokens (401), redirects and malformed responses never do.
+        sessions = await self.api("GET", self.s.emby, "/Sessions", token)
+        if (not isinstance(sessions, list) or not sessions
+                or any(not isinstance(x, dict) or not x.get("UserId") or x.get("AdditionalUsers") for x in sessions)):
+            raise Denied("identity_unavailable")
+        users = {x["UserId"] for x in sessions}
+        if (len(users) != 1 or not ID.fullmatch(next(iter(users)) or "")
+                or not any(x.get("DeviceId") == device for x in sessions)):
+            raise Denied("identity_unavailable")
+        return next(iter(users)), False
+
     async def redirect(self, request, item):
         token, device = credentials(request)
         s = self.s
@@ -234,25 +293,22 @@ class Service:
         info = await self.api("GET", s.emby, "/System/Info/Public", token)
         if not isinstance(info, dict) or info.get("Version") != s.verified_version:
             raise Denied("emby_version_not_verified", 503)
-        # Do not filter by the client-supplied DeviceId: remote-control permissions
-        # can expose OTHER users' sessions. Ambiguous identities must fail closed.
-        sessions = await self.api("GET", s.emby, "/Sessions", token)
-        if (not isinstance(sessions, list) or not sessions
-                or any(not isinstance(x, dict) or not x.get("UserId") or x.get("AdditionalUsers") for x in sessions)):
-            raise Denied("identity_unavailable")
-        users = {x.get("UserId") for x in sessions if isinstance(x, dict) and x.get("UserId")}
-        if (len(users) != 1 or not ID.fullmatch(next(iter(users)) or "")
-                or not any(isinstance(x, dict) and x.get("DeviceId") == device and x.get("UserId") in users for x in sessions)):
-            raise Denied("identity_unavailable")
-        user = next(iter(users))
+        user, administrator = await self.identity(token, device)
         profile = await self.api("GET", s.emby, f"/Users/{user}", token)
         if not isinstance(profile, dict):
             raise Denied("identity_unavailable")
         policy = profile.get("Policy", {})
-        if (profile.get("Id") != user or not isinstance(policy, dict) or policy.get("IsDisabled") is not False
-                or policy.get("EnableMediaPlayback") is not True or policy.get("EnableRemoteAccess") is not True
-                or policy.get("IsAdministrator") is not False or policy.get("EnableRemoteControlOfOtherUsers") is not False):
-            raise Denied("playback_not_allowed")
+        if profile.get("Id") != user or not isinstance(policy, dict):
+            raise Denied("identity_unavailable")
+        if policy.get("IsDisabled") is not False:
+            raise Denied("user_disabled_or_policy_unknown")
+        if policy.get("EnableMediaPlayback") is not True:
+            raise Denied("media_playback_not_allowed")
+        if policy.get("EnableRemoteAccess") is not True:
+            raise Denied("remote_access_not_allowed")
+        if (policy.get("IsAdministrator") is not administrator
+                or (not administrator and policy.get("EnableRemoteControlOfOtherUsers") is not False)):
+            raise Denied("identity_unavailable")
         # These policies cannot be faithfully enforced after issuing a CDN URL.
         # Do not reconstruct schedules, concurrency rules, plugin authentication,
         # or untested parental/tag/subfolder access rules locally.

@@ -17,6 +17,11 @@ EXPECTED_VERSION = os.getenv("LIVE_EMBY_VERSION", "4.9.1.80")
 pytestmark = pytest.mark.skipif(not BASE or os.getenv("LIVE_EMBY_DISPOSABLE") != "YES", reason="requires explicitly disposable Emby")
 
 
+class DisposableFixture(tuple):
+    def __repr__(self):
+        return "<disposable Emby fixture; credentials redacted>"
+
+
 @pytest.fixture(scope="module")
 def live():
     api = httpx.Client(base_url=BASE + "/", timeout=15, follow_redirects=False, trust_env=False)
@@ -68,7 +73,9 @@ def live():
         if role == "controller": policy["EnableRemoteControlOfOtherUsers"] = True
         api.post(f'Users/{user["Id"]}/Policy', headers=ah, json=policy).raise_for_status()
         accounts[role] = login(name, role + "-device")
-    yield api, ah, accounts, item
+    accounts["admin"] = admin
+    accounts["admin-revoked"] = login("audit-admin", "admin-revoked-device", "audit-local-only-72!")
+    yield DisposableFixture((api, ah, accounts, item))
     api.close()
 
 
@@ -106,8 +113,9 @@ def request_args(live, role="allowed"):
 
 
 @pytest.mark.parametrize("method", ["GET", "HEAD"])
-def test_real_allowed(live, proxy, method):
-    url, params = request_args(live)
+@pytest.mark.parametrize("role", ["allowed", "admin"])
+def test_real_allowed(live, proxy, method, role):
+    url, params = request_args(live, role)
     result = proxy[0].request(method, url, params=params, headers={"Range": "bytes=1-2"})
     assert result.status_code == 302, result.text
     assert result.headers["Location"] == "https://8.8.8.8/video.mkv?sign=fresh"
@@ -130,21 +138,78 @@ def test_real_spoof_device(live, proxy):
     assert proxy[1].ol_calls == 0
 
 
-def test_real_invalid_missing_source_mismatch(live, proxy):
-    url, params = request_args(live)
+@pytest.mark.parametrize("role", ["allowed", "admin"])
+def test_real_invalid_missing_source_mismatch(live, proxy, role):
+    url, params = request_args(live, role)
     assert proxy[0].get(url).status_code == 401
     assert proxy[0].get(url, params=dict(params, api_key="not-a-valid-token")).status_code == 403
     assert proxy[0].get(url, params=dict(params, MediaSourceId="unrelated")).status_code in (403, 422, 502)
     assert proxy[1].ol_calls == 0
 
 
-def test_real_revocation_no_cache(live, proxy):
+@pytest.mark.parametrize("role", ["revoked", "admin-revoked"])
+def test_real_revocation_no_cache(live, proxy, role):
     api, _, accounts, _ = live
-    url, params = request_args(live, "revoked")
+    url, params = request_args(live, role)
     assert proxy[0].get(url, params=params).status_code == 302
-    api.post("Sessions/Logout", headers={"X-Emby-Token": accounts["revoked"]["AccessToken"]}).raise_for_status()
+    api.post("Sessions/Logout", headers={"X-Emby-Token": accounts[role]["AccessToken"]}).raise_for_status()
     assert proxy[0].get(url, params=params).status_code == 403
     assert proxy[1].ol_calls == 1
+
+
+@pytest.mark.parametrize("field", ["EnableMediaPlayback", "EnableRemoteAccess"])
+def test_real_admin_policy_still_enforced(live, proxy, field):
+    api, ah, accounts, _ = live
+    uid = accounts["admin"]["User"]["Id"]
+    saved = api.get(f"Users/{uid}", headers=ah).json()["Policy"]
+    changed = dict(saved, **{field: False})
+    api.post(f"Users/{uid}/Policy", headers=ah, json=changed).raise_for_status()
+    try:
+        url, params = request_args(live, "admin")
+        params["UserId"] = accounts["allowed"]["User"]["Id"]
+        result = proxy[0].get(url, params=params)
+        assert result.status_code == 403
+        assert "location" not in result.headers and proxy[1].ol_calls == 0
+    finally:
+        api.post(f"Users/{uid}/Policy", headers=ah, json=saved).raise_for_status()
+
+
+@pytest.mark.parametrize("hidden,disabled", [(False, False), (True, False), (True, True)])
+def test_real_multiple_admins_are_ambiguous(live, proxy, hidden, disabled):
+    api, ah, _, _ = live
+    user = api.post("Users/New", headers=ah, json={"Name": "extra-admin-" + uuid.uuid4().hex[:8]}).json()
+    policy = dict(user["Policy"], IsAdministrator=True, IsHidden=hidden, IsDisabled=disabled)
+    api.post(f'Users/{user["Id"]}/Policy', headers=ah, json=policy).raise_for_status()
+    try:
+        url, params = request_args(live, "admin")
+        result = proxy[0].get(url, params=params)
+        assert result.status_code == 403
+        assert result.json()["error"] == "administrator_identity_ambiguous"
+        assert proxy[1].ol_calls == 0
+    finally:
+        api.post(f'Users/{user["Id"]}/Policy', headers=ah, json=user["Policy"]).raise_for_status()
+
+
+def test_real_server_key_cannot_impersonate_user(live, proxy, caplog):
+    api, ah, _, _ = live
+    name = "service-key-" + uuid.uuid4().hex
+    api.post("Auth/Keys", params={"App": name}, headers=ah).raise_for_status()
+    keys = api.get("Auth/Keys", headers=ah).json()["Items"]
+    key = next(x["AccessToken"] for x in keys if x.get("AppName") == name)
+    url, params = request_args(live, "admin")
+    result = proxy[0].get(url, params=dict(params, api_key=key, UserId="forged-admin"))
+    assert result.status_code == 403
+    assert result.json()["error"] == "service_key_not_user_token"
+    assert proxy[1].ol_calls == 0
+    assert key not in result.text + str(result.headers) + caplog.text
+
+
+def test_real_forged_admin_claim_cannot_expand_library_access(live, proxy):
+    _, _, accounts, _ = live
+    url, params = request_args(live, "denied")
+    params["UserId"] = accounts["admin"]["User"]["Id"]
+    result = proxy[0].get(url, params=params)
+    assert result.status_code == 403 and proxy[1].ol_calls == 0
 
 
 def test_prove_playbackinfo_is_not_authorization(live):

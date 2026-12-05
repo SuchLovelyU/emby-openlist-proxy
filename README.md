@@ -9,13 +9,13 @@ Python / FastAPI / httpx 单容器服务。Nginx 仅将下面两种原文件请�
 
 服务逐次检查 Emby 用户、资源和媒体源，解析 STRM 中允许的 OpenList `/d/` 地址，调用 `POST /api/fs/get`，返回不缓存的 302。服务不请求旧 `/d/` 链接、不下载或转发视频、不运行 ffmpeg、不扫描媒体库、不改写 STRM。登录、海报、PlaybackInfo、进度、转码、HLS、字幕继续走现有 Nginx → Emby。
 
-**先阅读兼容范围：本版只对隔离实测的 Emby 4.9.1.80 / 4.10.3.0 + 原生认证 + 普通用户 + QuarkTV 原文件直链提供有限支持。默认不开启直链签发；不是任意 Emby 版本和任意 OpenList 驱动的通用授权网关。** 未确认的版本、策略、来源一律失败；没有管理员密钥旁路，也不提供任意路径/URL 换链接口。构建、部署不需要修改源码。版本扩展需要新增真实鉴权验证，不能仅修改版本字符串绕过限制。
+**先阅读兼容范围：本版对隔离实测的 Emby 4.9.1.80 / 4.10.3.0 + 原生认证 + 普通用户或可可靠识别的唯一管理员 + QuarkTV 原文件直链提供有限支持。默认不开启直链签发；不是任意 Emby 版本和任意 OpenList 驱动的通用授权网关。** 未确认的版本、策略、来源一律失败；没有管理员密钥旁路，也不提供任意路径/URL 换链接口。构建、部署不需要修改源码。版本扩展需要新增真实鉴权验证，不能仅修改版本字符串绕过限制。
 
 ## 获取项目与预构建镜像
 
 - 源码：[SuchLovelyU/emby-openlist-proxy](https://github.com/SuchLovelyU/emby-openlist-proxy)
 - Docker Hub：[suchlovelyu/emby-openlist-proxy](https://hub.docker.com/r/suchlovelyu/emby-openlist-proxy)
-- 当前固定标签：`2026.12.05-2`；滚动标签：`latest`。初版 `2026.12.05` 保留用于回滚，它只支持 Emby 4.9.1.80。
+- 当前固定标签：`2026.12.05-3`；滚动标签：`latest`。初版 `2026.12.05` 只支持 Emby 4.9.1.80；`2026.12.05-2` 增加 4.10.3.0，但仍拒绝管理员。旧标签保留用于回滚。
 - 预构建镜像为 `linux/amd64`，与本项目已验证的本地生产镜像内容一致。其他架构的预构建镜像尚未发布。
 
 不需要在服务器构建镜像时，使用独立的 [docker-compose.image.yml](docker-compose.image.yml)：
@@ -30,9 +30,9 @@ docker compose -f docker-compose.image.yml pull
 docker compose -f docker-compose.image.yml up -d
 ```
 
-`IMAGE_TAG` 环境变量默认 `2026.12.05-2`，可设为 `latest`；它只用于预构建镜像版 Compose。签发开关仍默认关闭，不因使用公开镜像而跳过权限或直链验收。使用该文件后，查看日志、停止、更新等命令也应带 `-f docker-compose.image.yml`。需要本地构建时，继续使用原有 `docker-compose.yml` 及本文后续构建步骤。
+`IMAGE_TAG` 环境变量默认 `2026.12.05-3`，可设为 `latest`；它只用于预构建镜像版 Compose。签发开关仍默认关闭，不因使用公开镜像而跳过权限或直链验收。使用该文件后，查看日志、停止、更新等命令也应带 `-f docker-compose.image.yml`。需要本地构建时，继续使用原有 `docker-compose.yml` 及本文后续构建步骤。
 
-从初版升级到 Emby 4.10.3.0 支持版：填写 `.env` 中 `EMBY_AUTH_VERIFIED_VERSION=4.10.3.0`，使用镜像版 Compose 时将 `IMAGE_TAG` 改为 `2026.12.05-2` 或 `latest`，然后执行 pull 和 `up -d --force-recreate`。只执行 restart 不会重新加载 `.env` 或拉取新镜像。实际版本必须匹配，其他权限检查不会被跳过。
+从旧版升级：填写实际已验收的 Emby 版本，例如 `.env` 中 `EMBY_AUTH_VERIFIED_VERSION=4.10.3.0`；使用镜像版 Compose 时将 `IMAGE_TAG` 改为 `2026.12.05-3` 或 `latest`，然后执行 pull 和 `up -d --force-recreate`。只执行 restart 不会重新加载 `.env` 或拉取新镜像。唯一管理员支持不需要额外开关或配置服务密钥。
 
 ## 接口核实与权限边界
 
@@ -44,8 +44,8 @@ docker compose -f docker-compose.image.yml up -d
 
 1. 读取用户 Token 与 DeviceId，拒绝缺失、冲突的凭证。不信任客户端提供的 UserId。
 2. 检查公开服务器版本与配置验收版本完全一致，且属于代码已实测版本集合。
-3. 使用请求者 Token 调用无 DeviceId 过滤的 `/Sessions`。要求全部已认证会话仅属于一个用户，包含请求的 DeviceId；拒绝匿名、附加用户、身份歧义。过滤 DeviceId 会隐藏跨用户遥控风险，故禁止这样做。
-4. 使用相同 Token 读取该用户策略。要求非管理员、非禁用、允许播放、允许远程访问、禁止跨用户遥控。资料读取成功本身不是身份认证。
+3. 使用请求者 Token 调用管理员专用 `/Auth/Keys`。403 时进入普通用户路径：使用无 DeviceId 过滤的 Sessions，要求只有一个用户、包含请求 DeviceId、没有附加用户，且用户不是管理员或跨用户遥控用户。200 时进入管理员身份确认：读取完整服务 API Key 列表，若请求 Token 在其中则拒绝；再以相同 Token 调用管理员专用 `/Users/Query`，要求完整用户列表中恰好一个管理员，才确定其用户 ID。401、重定向、异常响应不作为普通用户回退依据。
+4. 使用相同 Token 读取已确认用户的策略。要求非禁用、允许播放、允许远程访问，且角色与身份确认结果一致。资料读取成功本身不是身份认证，管理员身份也不替代播放授权。
 5. 使用相同 Token 调用 `/Items?Ids=...&Recursive=true&Fields=MediaSources,Path&Limit=2`，**不传 UserId**，由 Emby 按 Token 自身上下文过滤资源。要求目标精确出现且不是目录；没有全库查询或遍历。
 6. 使用相同 Token 请求 `/Items/{id}/PlaybackInfo`，**不传 UserId**、禁止转码和自动打开流。要求无 ErrorCode；精确选择指定 MediaSourceId，并与目标 item 的 MediaSources 交叉检查。未指定时只接受唯一媒体源；禁止猜选。
 7. 只使用该媒体源 Path。远程 URL 必须精确命中配置的 origin 和 `/d/` 前缀；本地 `.strm` 必须通过可选只读目录映射读取。
@@ -54,12 +54,22 @@ docker compose -f docker-compose.image.yml up -d
 
 | 检查 | 实施依据 | 失败行为 |
 |---|---|---|
-| Token 有效、未撤销 | 使用原 Token 的 Sessions 请求，由 Emby 验证 | 401/403，无 Location |
+| Token 有效、未撤销 | 使用原 Token 的管理员接口或 Sessions 请求，由 Emby 验证；排除服务 API Key | 401/403，无 Location |
 | 用户能访问资源 | Emby 自身当前用户上下文的 Items 精确查询 | 403，无 OpenList 调用 |
 | 用户能播放 | 读取明确的 EnableMediaPlayback 等策略；未知规则拒绝；再请求 PlaybackInfo | 403 |
 | 指定源归属和可直连性 | 两个 Emby 响应的媒体源 ID 交叉检查；检查直接播放/流能力和所需请求头 | 403/422 |
 
-这不是完整重建 Emby 权限系统。下列未能可靠执行的策略直接拒绝：访问时间表、并发流限制、远程码率限制、分级限制、标签筛选、未分级限制、排除子目录、RestrictedFeatures、非默认认证插件。只支持已实测的媒体库级可见性限制。管理员、跨用户遥控、混合用户会话也拒绝。明确的失败优先于放行不确定请求。
+这不是完整重建 Emby 权限系统。下列未能可靠执行的策略直接拒绝：访问时间表、并发流限制、远程码率限制、分级限制、标签筛选、未分级限制、排除子目录、RestrictedFeatures、非默认认证插件。只支持已实测的媒体库级可见性限制。普通用户路径仍拒绝跨用户遥控和混合用户会话。明确的失败优先于放行不确定请求。
+
+### 管理员支持的边界
+
+管理员不再因角色本身被拒绝，但必须能确认其具体身份。当前支持**整个 Emby 服务器只有一个管理员账户**的场景，隐藏或已禁用的管理员账户也计数；其他普通用户在线不影响这个管理员的播放。
+
+身份依据是：Emby 管理员专用接口认可请求 Token 的管理能力，完整 API Key 列表排除服务密钥，再由完整用户列表确定唯一管理员。这里只使用客户端自己的用户 Token，没有配置另一个管理员密钥，也不信任客户端声明的 UserId/DeviceId。随后仍检查该管理员自己的禁用、播放、远程访问、资源和媒体源权限。
+
+为证明列表完整性，两类列表最多各 256 条，必须有一致的 TotalRecordCount；分页未完整、模型异常、无法读取管理接口、存在多个管理员都会明确失败。不会从多个管理员中猜选，也不会忽略隐藏/禁用管理员来凑成唯一管理员。多个管理员的可靠 Token→用户身份绑定尚未实现，不能声称该场景已经支持。
+
+排除 API Key 时会以请求者本身已有的管理权限读取服务密钥列表。响应只在请求内存中处理，不缓存、不记录、不返回客户端。此流程只调用查询接口，不发起登录、会话控制或用户/权限修改请求。
 
 Emby 服务器或 Nginx 若还实施来源 IP、地域、额外认证或其他全局规则，必须让这些规则覆盖新入口，并完成真实验收；内部 API 请求的来源是容器，不能宣称自动保留客户端 IP 语义。无法确认时保持签发开关关闭。
 
@@ -83,7 +93,7 @@ sequenceDiagram
     participant Q as Quark/CDN
     C->>N: original 播放请求 + 用户凭证
     N->>P: 保留路径、参数和认证头
-    P->>E: 同一用户 Token 的会话、策略、资源、播放源检查
+    P->>E: 同一用户 Token 的身份、策略、资源、播放源检查
     E-->>P: 已授权资源与媒体源
     P->>O: 文件路径 + 服务端 OpenList Token
     O-->>P: raw_url
@@ -285,7 +295,7 @@ docker run --rm \
 
 先核对版本和策略范围。在代理尚未接入公开 Nginx 的阶段，临时在 `.env` 填实际版本，例如 `EMBY_AUTH_VERIFIED_VERSION=4.10.3.0`（服务器为 4.9.1.80 时填写该值）、`OPENLIST_DIRECT_VERIFIED=true` 用于本机验收；若任一真实检查失败，立即恢复为空/false，不能上线。验收开关是部署者对限定行为的确认，不是绕过其他检查的授权。
 
-从一个**真实普通用户的播放请求**获取 item ID、MediaSourceId、DeviceId、用户 Token。使用只显示安全结果的工具（Token 在终端隐藏输入，不写命令行）：
+从一个**真实普通用户或满足唯一管理员条件的播放请求**获取 item ID、MediaSourceId、DeviceId、用户 Token。使用只显示安全结果的工具（Token 在终端隐藏输入，不写命令行）：
 
 ```bash
 docker compose exec \
@@ -300,7 +310,7 @@ docker compose exec \
 
 还需完成：
 
-1. 正常普通用户在实际 Emby 客户端播放；DevTools/抓包确认 original 返回 302，随后视频请求直接到 Quark/CDN，未拼接 Emby Token。
+1. 正常普通用户或唯一管理员在实际 Emby 客户端播放；DevTools/抓包确认 original 返回 302，随后视频请求直接到 Quark/CDN，未拼接 Emby Token。
 2. 空 Token、随机 Token 均无 Location；在 Emby 撤销一个测试用户会话后，用原 Token 重试，下一次必须被拒绝。注意不要撤销正在使用的管理员会话。
 3. 用无目标媒体库权限的独立账号测试同一个 item，必须拒绝；用可见但禁播的账号测试，必须拒绝。再伪造 MediaSourceId、DeviceId 和 UserId，必须不能扩大权限。
 4. 对真实播放持续观察 Nginx、Emby、代理容器网络计数及客户端请求。代理和 Emby 只有短小控制请求，没有随影片时长增长的视频吞吐。OpenList 也不应充当视频中转。
@@ -322,7 +332,7 @@ URL 路径按 UTF-8 **只解码一次**：支持中文、空格、emoji，`%20` 
 - 不签发 HTTP 目标，只接受 HTTPS。校验端口、userinfo、控制字符、配置的域名约束和 DNS **全部**返回地址；回环、私网、链路本地、保留地址、云元数据地址均拒绝。对管理员配置的内部 Emby/OpenList 地址允许私网，不把此信任扩展到 raw_url。
 - 代理不连接、下载或探测 raw_url，只做 DNS/URL 检查。HTTP 上游不自动跟随任何重定向。客户端后来发生的 DNS 变化、CDN 再次跳转和第三方客户端自行转发请求头不受本代理控制；不能声称约束客户端最终网络行为。验收工具不携带 Emby 凭证访问 CDN。
 - 已经签发的地址、已经开始的播放不会因 Token 撤销立即失效；撤销保证的是**下一次代理请求**重新鉴权。一次检查过程中策略变化也无法与签发形成 Emby 事务。
-- 此版不支持完整的 Emby 策略、管理员播放、遥控其他用户、混合用户会话、未知 Emby 版本、其他 OpenList 驱动、Cookie/请求头依赖或需要客户端特殊 IP 的直链。不能可靠确认就失败。
+- 此版不支持完整的 Emby 策略、多个管理员的身份绑定、普通用户跨用户遥控或混合会话、未知 Emby 版本、其他 OpenList 驱动、Cookie/请求头依赖或需要客户端特殊 IP 的直链。不能可靠确认就失败。
 - 浏览器播放还受 CDN CORS、编解码和客户端重定向实现影响；本服务不做转码或修复这些问题。主动请求转码、HLS 的客户端继续走原 Nginx → Emby，不能声称它们也会直链。
 - GET 和 HEAD 都重新鉴权并返回同样类型的 302，无响应正文。302 没有视频 Content-Range；Range 应由客户端在重定向后发往源站。本服务不会篡改 Range，也不会代为读取源站数据。原始认证查询不会拼接到 Location。
 - 本地 STRM 读取只支持 Linux 容器；Windows 宿主机可构建/测试 Docker 镜像，但不将 Windows 路径猜成 Linux 路径。私有上游 HTTPS 必须提供系统信任的有效证书，本服务没有关闭 TLS 校验的开关。
@@ -332,7 +342,10 @@ URL 路径按 UTF-8 **只解码一次**：支持中文、空格、emoji，`%20` 
 | HTTP | 常见原因码 | 处理 |
 |---|---|---|
 | 401 | credentials_required / device_id_required / ambiguous_credentials | 检查 Nginx 原始参数、认证头、真实会话 DeviceId |
-| 403 | upstream_denied / item_not_accessible / playback_not_allowed / unsupported_user_policy / identity_unavailable / media_source_mismatch | 检查用户、会话和已支持的权限范围，不做管理员旁路 |
+| 403 | upstream_denied / item_not_accessible / media_playback_not_allowed / remote_access_not_allowed / user_disabled_or_policy_unknown / unsupported_user_policy / identity_unavailable / media_source_mismatch | 检查用户、会话和已支持的权限范围，不做管理员旁路 |
+| 403 | administrator_identity_ambiguous | 服务器并非恰好一个管理员，无法确定请求者身份；隐藏或禁用管理员也计数 |
+| 403 | administrator_identity_unavailable | 管理接口响应不完整、模型未知、超过 256 条或身份依据不足 |
+| 403 | service_key_not_user_token | 请求使用的是 Emby 服务 API Key，应使用客户端登录得到的用户 Token |
 | 422 | strm_mapping_required / source_path_unavailable / source_not_directly_playable | 核查选中媒体源、只读映射，拒绝猜路径 |
 | 502 | upstream_http_error / upstream_invalid_response / openlist_business_error / direct_url_missing / direct_address_not_public / openlist_provider_not_supported | 检查内部地址、OpenList 挂载、真实直链模式及域名白名单 |
 | 503 | emby_authorization_not_verified / emby_version_not_verified / openlist_direct_not_verified / busy | 完成限定范围验收、检查版本或降低并发；不要放宽未知版本 |

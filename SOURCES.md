@@ -7,6 +7,8 @@
 | [Emby 用户认证](https://dev.emby.media/doc/restapi/User-Authentication.html) | 登录结果 AccessToken 用 X-Emby-Token 发送；POST /Sessions/Logout 撤销 Token。资料中的 Authorization/DeviceId 是客户端标识，不能直接把 UserId 当作可信身份 |
 | [Emby Sessions](https://dev.emby.media/reference/RestAPI/SessionsService/getSessions.html) | GET /Sessions 返回会话及 UserId、DeviceId；遥控权限会改变可见会话集合，必须实测且拒绝歧义 |
 | [Emby 用户资料](https://dev.emby.media/reference/RestAPI/UserService/getUsersById.html) | GET /Users/{Id} 返回 UserDto 和 Policy；成功读取不能绑定 Token 身份 |
+| [Emby 服务密钥列表](https://dev.emby.media/reference/RestAPI/SessionsService/getAuthKeys.html) | GET /Auth/Keys 官方声明需要管理员认证，支持 StartIndex/Limit。官方响应类型标为 unknown；本项目仅对两个实测版本确认的 Items、TotalRecordCount、AccessToken 模型开放，并拒绝不完整/异常结构。使用请求者自己的 Token，排除服务 API Key，不接受管理能力本身代替播放权限 |
+| [Emby 用户查询](https://dev.emby.media/reference/RestAPI/UserService/getUsersQuery.html) | GET /Users/Query 是管理员接口；读取完整用户集合并检查 Policy.IsAdministrator。仅在排除服务 Key 且存在唯一管理员时绑定身份，多管理员拒绝；隐藏/禁用管理员的计数经过真实验证 |
 | [Emby Items 查询](https://dev.emby.media/reference/RestAPI/ItemsService/getItems.html) | GET /Items 支持 Ids、UserId、Recursive、Fields、Limit；本项目省略 UserId，通过真实测试确认 Token 自身上下文的资源过滤 |
 | [Emby 用户 item](https://dev.emby.media/reference/RestAPI/UserLibraryService/getUsersByUseridItemsById.html) | 返回 item/MediaSources；不能假设按 ID 读取成功就代表可播放；当前核查模型无可靠 PlayAccess 字段 |
 | [Emby PlaybackInfo](https://dev.emby.media/reference/RestAPI/MediaInfoService/postItemsByIdPlaybackinfo.html) | POST /Items/{Id}/PlaybackInfo；请求的 MediaSourceId、EnableDirectPlay、EnableDirectStream、EnableTranscoding、IsPlayback、AutoOpenLiveStream；响应 MediaSources、ErrorCode 等。此接口实测不能独立阻止受限资源查询 |

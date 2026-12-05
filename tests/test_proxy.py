@@ -27,6 +27,7 @@ def rig(monkeypatch):
     source = {"Id": "source", "Path": REMOTE, "SupportsDirectPlay": True}
     responses = {
         "/emby/System/Info/Public": {"Version": "4.9.1.80"},
+        "/emby/Auth/Keys": httpx.Response(403),
         "/emby/Sessions": [{"UserId": "user", "DeviceId": "device"}],
         "/emby/Users/user": {"Id": "user", "Policy": {"IsDisabled": False, "EnableMediaPlayback": True, "EnableRemoteAccess": True, "IsAdministrator": False, "EnableRemoteControlOfOtherUsers": False}},
         "/emby/Items": {"Items": [{"Id": "2777", "IsFolder": False, "PlayAccess": "Full", "MediaSources": [source]}]},
@@ -74,7 +75,7 @@ def test_success_and_range(rig, method, prefix):
     assert result.headers["location"] == DIRECT
     assert result.headers["cache-control"] == "no-store"
     assert result.content == b""
-    assert len(calls) == 6
+    assert len(calls) == 7
     assert not any("pan.example.com" in str(x.url) for x in calls)
     assert json.loads(calls[-1].content)["path"] == "/quark/某剧/Season 01/片😀#?.mkv"
     playback = json.loads(calls[-2].content)
@@ -105,7 +106,7 @@ def test_invalid_expired_revoked(rig, status):
     r["/emby/Sessions"] = httpx.Response(status, text=OL_TOKEN)
     out = c.get(URL)
     assert out.status_code == 403 and "location" not in out.headers
-    assert len(calls) == 2
+    assert len(calls) == 3
 
 
 @pytest.mark.parametrize("case", ["invisible", "folder", "policy-denied", "disabled", "remote-denied", "identity", "ambiguous-identity", "admin", "remote-control", "mismatch", "multiple", "requires-open", "headers"])
@@ -204,6 +205,90 @@ def test_version_changed(rig):
     c, r, _, calls = rig
     r["/emby/System/Info/Public"]["Version"] = "changed"
     assert c.get(URL).status_code == 503 and len(calls) == 1
+
+
+def make_admin(rig):
+    _, responses, _, _ = rig
+    profile = responses["/emby/Users/user"]
+    profile["Policy"].update(IsAdministrator=True, EnableRemoteControlOfOtherUsers=True)
+    responses["/emby/Auth/Keys"] = {"Items": [], "TotalRecordCount": 0}
+    responses["/emby/Users/Query"] = {"Items": [profile], "TotalRecordCount": 1}
+
+
+def test_admin_identity_does_not_depend_on_visible_sessions(rig):
+    make_admin(rig)
+    c, r, _, calls = rig
+    r["/emby/Sessions"] = [{"UserId": "other", "DeviceId": "device"}]
+    assert c.get(URL + "&UserId=forged").status_code == 302
+    assert all(x.url.path != "/emby/Sessions" for x in calls)
+
+
+@pytest.mark.parametrize("field,value", [("EnableMediaPlayback", False), ("EnableRemoteAccess", False), ("IsDisabled", True)])
+def test_admin_role_does_not_override_own_policy(rig, field, value):
+    make_admin(rig)
+    c, r, _, calls = rig
+    r["/emby/Users/user"]["Policy"][field] = value
+    assert c.get(URL).status_code == 403
+    assert not any(x.url.host == "ol" for x in calls)
+
+
+def test_server_api_key_is_not_a_user_token(rig, caplog):
+    make_admin(rig)
+    c, r, _, calls = rig
+    r["/emby/Auth/Keys"] = {"Items": [{"AccessToken": USER_TOKEN}], "TotalRecordCount": 1}
+    result = c.get(URL)
+    assert result.status_code == 403 and result.json()["error"] == "service_key_not_user_token"
+    assert not any(x.url.path == "/emby/Users/Query" for x in calls)
+    assert USER_TOKEN not in result.text + str(result.headers) + caplog.text
+
+
+@pytest.mark.parametrize("result", [[], {}, {"Items": [], "TotalRecordCount": 1},
+    {"Items": [], "TotalRecordCount": True}, {"Items": [], "TotalRecordCount": 257},
+    {"Items": [{}], "TotalRecordCount": 1}])
+def test_incomplete_or_unknown_key_records_rejected(rig, result):
+    make_admin(rig)
+    c, r, _, calls = rig
+    r["/emby/Auth/Keys"] = result
+    assert c.get(URL).status_code == 403
+    assert not any(x.url.host == "ol" for x in calls)
+
+
+@pytest.mark.parametrize("result", [
+    {"Items": [], "TotalRecordCount": 0},
+    {"Items": [{"Id": "one", "Policy": {"IsAdministrator": True}}, {"Id": "two", "Policy": {"IsAdministrator": True}}], "TotalRecordCount": 2},
+    {"Items": [{"Id": "one", "Policy": {"IsAdministrator": True}}], "TotalRecordCount": 2},
+    {"Items": [{"Id": "one", "Policy": {}}], "TotalRecordCount": 1},
+])
+def test_admin_identity_requires_complete_unique_admin(rig, result):
+    make_admin(rig)
+    c, r, _, calls = rig
+    r["/emby/Users/Query"] = result
+    assert c.get(URL).status_code == 403
+    assert not any(x.url.host == "ol" for x in calls)
+
+
+def test_invalid_admin_probe_does_not_fall_back_to_session_guess(rig):
+    c, r, _, calls = rig
+    r["/emby/Auth/Keys"] = httpx.Response(401)
+    assert c.get(URL).status_code == 403
+    assert len(calls) == 2
+
+
+def test_admin_role_change_after_identity_proof_is_rejected(rig):
+    make_admin(rig)
+    c, r, _, calls = rig
+    r["/emby/Users/Query"] = {"Items": [{"Id": "user", "Policy": {"IsAdministrator": True}}], "TotalRecordCount": 1}
+    r["/emby/Users/user"]["Policy"]["IsAdministrator"] = False
+    assert c.get(URL).status_code == 403
+    assert not any(x.url.host == "ol" for x in calls)
+
+
+def test_internal_admin_endpoints_are_not_exposed(rig):
+    c, _, _, calls = rig
+    for path in ("/Auth/Keys", "/Users/Query"):
+        result = c.get(path, headers={"X-Emby-Token": USER_TOKEN})
+        assert result.status_code == 404 and "AccessToken" not in result.text
+    assert calls == []
 
 
 @pytest.mark.parametrize("version", ["4.9.1.80", "4.10.3.0"])

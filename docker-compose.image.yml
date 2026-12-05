@@ -1,7 +1,7 @@
 # 使用 Docker Hub 已构建镜像；本地构建仍使用 docker-compose.yml。
 services:
   redirect:
-    image: suchlovelyu/emby-openlist-proxy:${IMAGE_TAG:-2026.12.05-2}
+    image: suchlovelyu/emby-openlist-proxy:${IMAGE_TAG:-2026.12.05-3}
     env_file: .env
     ports:
       - "127.0.0.1:${HOST_PORT:-18091}:${APP_PORT:-8080}"
