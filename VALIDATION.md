@@ -68,4 +68,16 @@ docker compose exec redirect id
 
 README 提供真实环境验收步骤与单字节 Range 工具。默认 `EMBY_AUTH_VERIFIED_VERSION` 为空、`OPENLIST_DIRECT_VERIFIED=false`，这些未验证情况不会默认放行。302 只说明限定检查成功并签发地址，不是完整播放验收。
 
-测试容器在交付前停止并清理；本地构建镜像保留，方便审查和复测。没有上传镜像仓库。
+测试容器在初始交付前停止并清理；本地构建镜像保留，方便审查和复测。初始验证阶段没有上传镜像仓库，后续按用户要求完成下述发布。
+
+## 后续公开发布
+
+2026-12-05 已将完整项目上传到 `SuchLovelyU/emby-openlist-proxy`，保留仓库原有 MIT LICENSE。生产镜像直接使用上述通过验证的本地构建结果，没有重新构建或修改应用源码。
+
+Docker Hub 的 `suchlovelyu/emby-openlist-proxy:2026.12.05` 和 `:latest` 均已上传，并通过公开 API 核对为 active、仓库公开可见。两个标签的摘要均为：
+
+```text
+sha256:e3d907b4701a61070da57088da7bcbe9cc0ef4f8849810b2d1dbdc077670cb4b
+```
+
+原生运行平台为 linux/amd64；索引中的 unknown/unknown 条目是构建证明，不代表另一个可运行架构。仓库新增 `docker-compose.image.yml`，可直接拉取镜像，不需要在服务器构建。兼容范围、验收开关和未完成的用户真实环境验证均未改变。
