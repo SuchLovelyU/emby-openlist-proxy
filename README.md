@@ -11,6 +11,27 @@ Python / FastAPI / httpx 单容器服务。Nginx 仅将下面两种原文件请�
 
 **先阅读兼容范围：本版只对隔离实测的 Emby 4.9.1.80 + 原生认证 + 普通用户 + QuarkTV 原文件直链提供有限支持。默认不开启直链签发；不是任意 Emby 版本和任意 OpenList 驱动的通用授权网关。** 未确认的版本、策略、来源一律失败；没有管理员密钥旁路，也不提供任意路径/URL 换链接口。构建、部署不需要修改源码。版本扩展需要新增真实鉴权验证，不能仅修改版本字符串绕过限制。
 
+## 获取项目与预构建镜像
+
+- 源码：[SuchLovelyU/emby-openlist-proxy](https://github.com/SuchLovelyU/emby-openlist-proxy)
+- Docker Hub：[suchlovelyu/emby-openlist-proxy](https://hub.docker.com/r/suchlovelyu/emby-openlist-proxy)
+- 可复现本次发布的标签：`2026.12.05`；滚动标签：`latest`。
+- 预构建镜像为 `linux/amd64`，与本项目已验证的本地生产镜像内容一致。其他架构的预构建镜像尚未发布。
+
+不需要在服务器构建镜像时，使用独立的 [docker-compose.image.yml](docker-compose.image.yml)：
+
+```bash
+git clone https://github.com/SuchLovelyU/emby-openlist-proxy.git
+cd emby-openlist-proxy
+cp .env.example .env
+chmod 600 .env
+# 编辑 .env，填写真实服务地址、OpenList Token 和允许的 origin；阅读后文兼容范围及验收步骤。
+docker compose -f docker-compose.image.yml pull
+docker compose -f docker-compose.image.yml up -d
+```
+
+`IMAGE_TAG` 环境变量默认 `2026.12.05`，可设为 `latest`；它只用于预构建镜像版 Compose。签发开关仍默认关闭，不因使用公开镜像而跳过权限或直链验收。使用该文件后，查看日志、停止、更新等命令也应带 `-f docker-compose.image.yml`。需要本地构建时，继续使用原有 `docker-compose.yml` 及本文后续构建步骤。
+
 ## 接口核实与权限边界
 
 核实日期：2026-12-05。官方资料、源码版本及实测差异见 [SOURCES.md](SOURCES.md)，实测结果见 [VALIDATION.md](VALIDATION.md)。

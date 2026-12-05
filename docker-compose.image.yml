@@ -1,0 +1,27 @@
+# 使用 Docker Hub 已构建镜像；本地构建仍使用 docker-compose.yml。
+services:
+  redirect:
+    image: suchlovelyu/emby-openlist-proxy:${IMAGE_TAG:-2026.12.05}
+    env_file: .env
+    ports:
+      - "127.0.0.1:${HOST_PORT:-18091}:${APP_PORT:-8080}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=8m
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 20s
+    mem_limit: 128m
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    # 可选只读 STRM 挂载，与 STRM_PATH_MAPPINGS 一致：
+    # volumes:
+    #   - /srv/strm:/strm:ro
