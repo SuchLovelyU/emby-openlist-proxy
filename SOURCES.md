@@ -17,4 +17,4 @@
 | [Nginx location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location) | 最长前缀、^~ 与正则顺序会影响接管；同级 location 不继承彼此配置 |
 | [Nginx proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) / [proxy_redirect](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_redirect) | 正则 location 使用无 URI 的 proxy_pass 保留路径和参数；proxy_redirect off 不改写 Location |
 
-真实隔离验证必须与 API 文档并用：文档列出字段，不等于承诺所有部署版本都实现相同的资源授权语义。测试以真实 Emby 4.9.1.80 为限定依据，未对其他版本做泛化声明。
+真实隔离验证必须与 API 文档并用：文档列出字段，不等于承诺所有部署版本都实现相同的资源授权语义。测试以真实 Emby 4.9.1.80 与 4.10.3.0 为限定依据，两者均执行真实鉴权与撤销回归，未对其他版本做泛化声明。

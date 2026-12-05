@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.main import Settings, create_app
 
 BASE = os.getenv("LIVE_EMBY_URL", "")
+EXPECTED_VERSION = os.getenv("LIVE_EMBY_VERSION", "4.9.1.80")
 pytestmark = pytest.mark.skipif(not BASE or os.getenv("LIVE_EMBY_DISPOSABLE") != "YES", reason="requires explicitly disposable Emby")
 
 
@@ -26,7 +27,7 @@ def live():
         except (httpx.HTTPError, ValueError): pass
         time.sleep(0.5)
     else: pytest.fail("disposable Emby did not start")
-    assert info["Version"] == "4.9.1.80"
+    assert info["Version"] == EXPECTED_VERSION
     # This flag intentionally does not support existing production setups.
     # New isolated fixture only. Password is a disposable local-test value.
     api.post("Startup/User", json={"Name": "audit-admin", "Password": "audit-local-only-72!"}).raise_for_status()
@@ -92,7 +93,7 @@ class SplitTransport(httpx.AsyncBaseTransport):
 def proxy(live):
     transport = SplitTransport()
     config = Settings(BASE, "http://openlist.test", "openlist-test-secret-long",
-                      (("https", "pan.example.com", 443),), "4.9.1.80", direct_verified=True)
+                      (("https", "pan.example.com", 443),), EXPECTED_VERSION, direct_verified=True)
     with TestClient(create_app(config, transport), follow_redirects=False) as client:
         yield client, transport
 

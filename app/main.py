@@ -19,7 +19,7 @@ from fastapi.responses import JSONResponse, Response
 LOG = logging.getLogger("redirect")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 PLAY = re.compile(r"/(?:emby/)?videos/([A-Za-z0-9_-]{1,128})/original\.([A-Za-z0-9]{1,12})\Z", re.I)
-AUDITED_VERSIONS = {"4.9.1.80"}
+AUDITED_VERSIONS = {"4.9.1.80", "4.10.3.0"}
 
 
 class Denied(Exception):

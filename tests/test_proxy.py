@@ -206,6 +206,22 @@ def test_version_changed(rig):
     assert c.get(URL).status_code == 503 and len(calls) == 1
 
 
+@pytest.mark.parametrize("version", ["4.9.1.80", "4.10.3.0"])
+def test_audited_server_version_matches_configuration(rig, version):
+    c, r, _, _ = rig
+    c.app.state.service.s = replace(S, verified_version=version)
+    r["/emby/System/Info/Public"]["Version"] = version
+    assert c.get(URL).status_code == 302
+
+
+def test_unknown_version_is_still_rejected(rig):
+    c, r, _, calls = rig
+    c.app.state.service.s = replace(S, verified_version="4.11.0.0")
+    r["/emby/System/Info/Public"]["Version"] = "4.11.0.0"
+    assert c.get(URL).status_code == 503
+    assert calls == []
+
+
 @pytest.mark.parametrize("field,value", [
     ("AccessSchedules", [{"DayOfWeek": "Monday"}]), ("SimultaneousStreamLimit", 1),
     ("RemoteClientBitrateLimit", 1000), ("BlockedTags", ["blocked"]),

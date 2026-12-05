@@ -9,13 +9,13 @@ Python / FastAPI / httpx 单容器服务。Nginx 仅将下面两种原文件请�
 
 服务逐次检查 Emby 用户、资源和媒体源，解析 STRM 中允许的 OpenList `/d/` 地址，调用 `POST /api/fs/get`，返回不缓存的 302。服务不请求旧 `/d/` 链接、不下载或转发视频、不运行 ffmpeg、不扫描媒体库、不改写 STRM。登录、海报、PlaybackInfo、进度、转码、HLS、字幕继续走现有 Nginx → Emby。
 
-**先阅读兼容范围：本版只对隔离实测的 Emby 4.9.1.80 + 原生认证 + 普通用户 + QuarkTV 原文件直链提供有限支持。默认不开启直链签发；不是任意 Emby 版本和任意 OpenList 驱动的通用授权网关。** 未确认的版本、策略、来源一律失败；没有管理员密钥旁路，也不提供任意路径/URL 换链接口。构建、部署不需要修改源码。版本扩展需要新增真实鉴权验证，不能仅修改版本字符串绕过限制。
+**先阅读兼容范围：本版只对隔离实测的 Emby 4.9.1.80 / 4.10.3.0 + 原生认证 + 普通用户 + QuarkTV 原文件直链提供有限支持。默认不开启直链签发；不是任意 Emby 版本和任意 OpenList 驱动的通用授权网关。** 未确认的版本、策略、来源一律失败；没有管理员密钥旁路，也不提供任意路径/URL 换链接口。构建、部署不需要修改源码。版本扩展需要新增真实鉴权验证，不能仅修改版本字符串绕过限制。
 
 ## 获取项目与预构建镜像
 
 - 源码：[SuchLovelyU/emby-openlist-proxy](https://github.com/SuchLovelyU/emby-openlist-proxy)
 - Docker Hub：[suchlovelyu/emby-openlist-proxy](https://hub.docker.com/r/suchlovelyu/emby-openlist-proxy)
-- 可复现本次发布的标签：`2026.12.05`；滚动标签：`latest`。
+- 当前固定标签：`2026.12.05-2`；滚动标签：`latest`。初版 `2026.12.05` 保留用于回滚，它只支持 Emby 4.9.1.80。
 - 预构建镜像为 `linux/amd64`，与本项目已验证的本地生产镜像内容一致。其他架构的预构建镜像尚未发布。
 
 不需要在服务器构建镜像时，使用独立的 [docker-compose.image.yml](docker-compose.image.yml)：
@@ -30,7 +30,9 @@ docker compose -f docker-compose.image.yml pull
 docker compose -f docker-compose.image.yml up -d
 ```
 
-`IMAGE_TAG` 环境变量默认 `2026.12.05`，可设为 `latest`；它只用于预构建镜像版 Compose。签发开关仍默认关闭，不因使用公开镜像而跳过权限或直链验收。使用该文件后，查看日志、停止、更新等命令也应带 `-f docker-compose.image.yml`。需要本地构建时，继续使用原有 `docker-compose.yml` 及本文后续构建步骤。
+`IMAGE_TAG` 环境变量默认 `2026.12.05-2`，可设为 `latest`；它只用于预构建镜像版 Compose。签发开关仍默认关闭，不因使用公开镜像而跳过权限或直链验收。使用该文件后，查看日志、停止、更新等命令也应带 `-f docker-compose.image.yml`。需要本地构建时，继续使用原有 `docker-compose.yml` 及本文后续构建步骤。
+
+从初版升级到 Emby 4.10.3.0 支持版：填写 `.env` 中 `EMBY_AUTH_VERIFIED_VERSION=4.10.3.0`，使用镜像版 Compose 时将 `IMAGE_TAG` 改为 `2026.12.05-2` 或 `latest`，然后执行 pull 和 `up -d --force-recreate`。只执行 restart 不会重新加载 `.env` 或拉取新镜像。实际版本必须匹配，其他权限检查不会被跳过。
 
 ## 接口核实与权限边界
 
@@ -103,7 +105,7 @@ sequenceDiagram
 | OPENLIST_URL | URL，无默认 | **必填**，内部 API 基址，不包含 `/api/fs/get` |
 | OPENLIST_TOKEN | 字符串，无默认 | **必填**，OpenList 的 Authorization 值，原样发送，不自动添加 Bearer；推荐限制到所需目录的账号 |
 | OPENLIST_ORIGINS | 逗号分隔 origin，无默认 | **必填**，示例 `https://pan.example.com,https://pan2.example.com:8443`；不允许路径、查询、通配符 |
-| EMBY_AUTH_VERIFIED_VERSION | 字符串，空 | 空则 503；完成目标服务器的权限验收后填写 `4.9.1.80`；目前其他版本拒绝；升级即失效 |
+| EMBY_AUTH_VERIFIED_VERSION | 字符串，空 | 空则 503；填写实际已验收版本 `4.9.1.80` 或 `4.10.3.0`，必须与服务器完全匹配；其他版本拒绝 |
 | OPENLIST_DIRECT_VERIFIED | 布尔，`false` | 真实确认 QuarkTV 原文件无需 Cookie/特殊请求头后才设 `true`；否则 503 |
 | UPSTREAM_TIMEOUT | 秒数，`8` | `0 < 值 <= 120`；单次 httpx 超时及 DNS 超时，整个请求另限制为该值 × 8 |
 | MAX_CONCURRENCY | 整数，`16` | 1–256，实际执行的请求上限及连接池上限；Uvicorn 总连接/任务另限制为其 2 倍，backlog 64 |
@@ -255,6 +257,19 @@ docker compose -p redirect-audit -f tests/compose.emby.yml down
 
 使用独立配置 tmpfs、两份合成 STRM、仅绑定 127.0.0.1:28096 的测试端口。每次重测前先 `down` 后再 `up`，不复用初始化状态。真实 Emby 接口、账号、策略、撤销流程均未 Mock；OpenList 与 CDN 仍为合成响应，不能据此声称 Quark 可播放。运行器无现有服务器凭证。不要把 `LIVE_EMBY_DISPOSABLE=YES` 用于已有服务器。
 
+默认夹具使用 Emby 4.9.1.80。验证 4.10.3.0 时，可在 Linux 终端选择其已核查官方镜像：
+
+```bash
+export LIVE_EMBY_IMAGE='emby/embyserver:4.10.3.0@sha256:b5c1a00316672f54d91fbc96b8e5376d6a06590ddf728fcb7dd59976bbf8bab5'
+export LIVE_EMBY_VERSION=4.10.3.0
+docker compose -p redirect-audit410 -f tests/compose.emby.yml up -d emby-audit
+docker compose -p redirect-audit410 -f tests/compose.emby.yml run --build --rm runner
+docker compose -p redirect-audit410 -f tests/compose.emby.yml down
+unset LIVE_EMBY_IMAGE LIVE_EMBY_VERSION
+```
+
+两种夹具共用本机 28096 端口，顺序运行并清理即可。正式回归测试不替换生产版本允许列表。
+
 Nginx 片段语法验证：
 
 ```bash
@@ -266,9 +281,9 @@ docker run --rm \
 
 ## 你的真实环境验收
 
-本项目没有访问或部署到你的现有服务器。以下必须由你在自己的环境执行；它们与本项目已执行的隔离测试是不同层级。
+本项目不使用你的 Emby/OpenList 凭证，也不部署或修改现有服务器。以下必须由你在自己的环境执行；它们与本项目已执行的隔离测试是不同层级。
 
-先核对版本和策略范围。在代理尚未接入公开 Nginx 的阶段，临时在 `.env` 填 `EMBY_AUTH_VERIFIED_VERSION=4.9.1.80`、`OPENLIST_DIRECT_VERIFIED=true` 用于本机验收；若任一真实检查失败，立即恢复为空/false，不能上线。验收开关是部署者对限定行为的确认，不是绕过其他检查的授权。
+先核对版本和策略范围。在代理尚未接入公开 Nginx 的阶段，临时在 `.env` 填实际版本，例如 `EMBY_AUTH_VERIFIED_VERSION=4.10.3.0`（服务器为 4.9.1.80 时填写该值）、`OPENLIST_DIRECT_VERIFIED=true` 用于本机验收；若任一真实检查失败，立即恢复为空/false，不能上线。验收开关是部署者对限定行为的确认，不是绕过其他检查的授权。
 
 从一个**真实普通用户的播放请求**获取 item ID、MediaSourceId、DeviceId、用户 Token。使用只显示安全结果的工具（Token 在终端隐藏输入，不写命令行）：
 
