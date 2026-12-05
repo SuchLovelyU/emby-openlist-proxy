@@ -190,18 +190,22 @@ def test_real_multiple_admins_are_ambiguous(live, proxy, hidden, disabled):
         api.post(f'Users/{user["Id"]}/Policy', headers=ah, json=user["Policy"]).raise_for_status()
 
 
-def test_real_server_key_cannot_impersonate_user(live, proxy, caplog):
+@pytest.mark.parametrize("variant", ["original", "uppercase", "hyphenated"])
+def test_real_server_key_cannot_impersonate_user(live, proxy, caplog, variant):
     api, ah, _, _ = live
     name = "service-key-" + uuid.uuid4().hex
     api.post("Auth/Keys", params={"App": name}, headers=ah).raise_for_status()
     keys = api.get("Auth/Keys", headers=ah).json()["Items"]
     key = next(x["AccessToken"] for x in keys if x.get("AppName") == name)
+    original_key = key
+    if variant == "uppercase": key = key.upper()
+    if variant == "hyphenated": key = str(uuid.UUID(key))
     url, params = request_args(live, "admin")
     result = proxy[0].get(url, params=dict(params, api_key=key, UserId="forged-admin"))
     assert result.status_code == 403
-    assert result.json()["error"] == "service_key_not_user_token"
+    if variant == "original": assert result.json()["error"] == "service_key_not_user_token"
     assert proxy[1].ol_calls == 0
-    assert key not in result.text + str(result.headers) + caplog.text
+    assert all(value not in result.text + str(result.headers) + caplog.text for value in (key, original_key))
 
 
 def test_real_forged_admin_claim_cannot_expand_library_access(live, proxy):
