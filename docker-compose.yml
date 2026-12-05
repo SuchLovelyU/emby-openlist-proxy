@@ -3,7 +3,7 @@ services:
     build:
       context: .
       target: runtime
-    image: emby-openlist-redirect:local
+    image: ${LOCAL_IMAGE:-emby-openlist-proxy:local-hls}
     env_file: .env
     ports:
       - "127.0.0.1:${HOST_PORT:-18091}:${APP_PORT:-8080}"

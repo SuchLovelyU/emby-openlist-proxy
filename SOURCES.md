@@ -1,22 +1,21 @@
-# 官方接口核实记录
+# 接口与实现依据
 
-核实于 2026-12-05。只用官方文档、官方源码和隔离 Emby 实测作为依据。以下不是完整 API 规范。
+本地修改核查日期：2026-12-05。源码依赖版本固定在 requirements.lock；这些链接用于接口与行为核对，文档结论以本版的隔离实测为补充。
 
-| 官方资料 | 本项目采用的事实 |
+| 资料 | 本版使用方式 |
 |---|---|
-| [Emby 用户认证](https://dev.emby.media/doc/restapi/User-Authentication.html) | 登录结果 AccessToken 用 X-Emby-Token 发送；POST /Sessions/Logout 撤销 Token。资料中的 Authorization/DeviceId 是客户端标识，不能直接把 UserId 当作可信身份 |
-| [Emby Sessions](https://dev.emby.media/reference/RestAPI/SessionsService/getSessions.html) | GET /Sessions 返回会话及 UserId、DeviceId；遥控权限会改变可见会话集合，必须实测且拒绝歧义 |
-| [Emby 用户资料](https://dev.emby.media/reference/RestAPI/UserService/getUsersById.html) | GET /Users/{Id} 返回 UserDto 和 Policy；成功读取不能绑定 Token 身份 |
-| [Emby 服务密钥列表](https://dev.emby.media/reference/RestAPI/SessionsService/getAuthKeys.html) | GET /Auth/Keys 官方声明需要管理员认证，支持 StartIndex/Limit。官方响应类型标为 unknown；本项目仅对两个实测版本确认的 Items、TotalRecordCount、AccessToken 模型开放，并拒绝不完整/异常结构。使用请求者自己的 Token，排除服务 API Key，不接受管理能力本身代替播放权限 |
-| [Emby 用户查询](https://dev.emby.media/reference/RestAPI/UserService/getUsersQuery.html) | GET /Users/Query 是管理员接口；读取完整用户集合并检查 Policy.IsAdministrator。仅在排除服务 Key 且存在唯一管理员时绑定身份，多管理员拒绝；隐藏/禁用管理员的计数经过真实验证 |
-| [Emby Items 查询](https://dev.emby.media/reference/RestAPI/ItemsService/getItems.html) | GET /Items 支持 Ids、UserId、Recursive、Fields、Limit；本项目省略 UserId，通过真实测试确认 Token 自身上下文的资源过滤 |
-| [Emby 用户 item](https://dev.emby.media/reference/RestAPI/UserLibraryService/getUsersByUseridItemsById.html) | 返回 item/MediaSources；不能假设按 ID 读取成功就代表可播放；当前核查模型无可靠 PlayAccess 字段 |
-| [Emby PlaybackInfo](https://dev.emby.media/reference/RestAPI/MediaInfoService/postItemsByIdPlaybackinfo.html) | POST /Items/{Id}/PlaybackInfo；请求的 MediaSourceId、EnableDirectPlay、EnableDirectStream、EnableTranscoding、IsPlayback、AutoOpenLiveStream；响应 MediaSources、ErrorCode 等。此接口实测不能独立阻止受限资源查询 |
-| [Emby 原文件播放 API](https://dev.emby.media/reference/RestAPI/VideoService.html) | 路径支持范围另由隔离 4.9.1.80 的 original 路由行为与用户给定请求约束确定；不扩展到未核实的转码/HLS路径。项目正常处理不调用 original，也不对旧 STRM 链接发探测 |
-| [OpenList API 官方索引](https://doc.oplist.org/api/apidocs) / [fs/get 官方接口](https://fox.oplist.org/364155733e0) | POST /api/fs/get，Authorization，path/password；响应业务 code 与 HTTP 状态要分别检查 |
-| [OpenList fs/get 源码，固定核查 commit](https://github.com/OpenListTeam/OpenList/blob/ef02ff04f740cbf2811d25698e5442d9ddf8d105/server/handles/fsread.go) | FsGetReq 只有 Path/Password；raw_url 可来自驱动 Link，也可能是本地代理 URL；Header 是 getHeader(meta...) 的 HTML 元数据，未暴露 Link.Header。不能把 header 解释为下载请求头，也不能虚构 refresh 强制刷新能力 |
-| [QuarkTV 驱动](https://github.com/OpenListTeam/OpenList/blob/ef02ff04f740cbf2811d25698e5442d9ddf8d105/drivers/quark_uc_tv/driver.go) / [下载 Link](https://github.com/OpenListTeam/OpenList/blob/ef02ff04f740cbf2811d25698e5442d9ddf8d105/drivers/quark_uc_tv/util.go) / [provider 名](https://github.com/OpenListTeam/OpenList/blob/ef02ff04f740cbf2811d25698e5442d9ddf8d105/drivers/quark_uc_tv/meta.go) | provider 为 QuarkTV；原文件下载分支创建的 Link 不附带 HTTP 请求头；另有网盘转码分支，部署应选原文件。本项目不复制其实现，不调用它的私有网盘 API |
-| [Nginx location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location) | 最长前缀、^~ 与正则顺序会影响接管；同级 location 不继承彼此配置 |
-| [Nginx proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) / [proxy_redirect](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_redirect) | 正则 location 使用无 URI 的 proxy_pass 保留路径和参数；proxy_redirect off 不改写 Location |
+| [Emby Sessions](https://dev.emby.media/reference/RestAPI/SessionsService/getSessions.html) | 使用请求者的用户 Token 发 GET /Sessions，验证凭证当前有效；不再推断唯一用户、管理员数量或检查媒体策略 |
+| [Emby API Key](https://dev.emby.media/doc/restapi/API-Key-Authentication.html) | 服务端配置 API Key 读取元数据；GET /Auth/Keys 返回完整密钥列表以排除客户端 API Key；密钥和用户登录 Token 用途分离 |
+| [Emby Items](https://dev.emby.media/reference/RestAPI/ItemsService/getItems.html) | 按 Ids / Fields=MediaSources,Path 查询单个条目，不扫描全库；本版使用服务端凭证，按需求跳过用户媒体访问策略 |
+| [Emby GET PlaybackInfo](https://dev.emby.media/reference/RestAPI/MediaInfoService/getItemsByIdPlaybackinfo.html) | 元数据 GET，使用服务 API Key；不发 POST IsPlayback，不触发主动播放或重建播放权限系统 |
+| [OpenList FsGet 官方源码](https://github.com/OpenListTeam/OpenList/blob/main/server/handles/fsread.go) | POST /api/fs/get，检查 HTTP 状态、code、data、is_dir、provider、raw_url；header 为 HTML 元数据，不将其当下载请求头 |
+| [QuarkTV 驱动](https://github.com/OpenListTeam/OpenList/tree/main/drivers/quark_uc_tv) | download 与 streaming 返回不同类型的 URL；保留 streaming 时可得到 HLS，兼容模式处理 VOD 媒体列表 |
+| [RFC 8216](https://www.rfc-editor.org/rfc/rfc8216) | 相对 URI 按播放列表有效地址解析；KEY/MAP 的 URI 属性同样改写。首版主动限制为带 ENDLIST 的 VOD 媒体列表，不递归处理主列表、直播、LL-HLS 或 DRM |
+| [httpcore 1.0.9 NetworkBackend](https://github.com/encode/httpcore/blob/1.0.9/httpcore/_backends/base.py) / [连接与 TLS](https://github.com/encode/httpcore/blob/1.0.9/httpcore/_async/connection.py) | CDN 专用 network backend 在连接时解析与验证公网 IP，再由 AnyIOBackend 连接字面量 IP；httpcore 仍按原始 hostname 设置 TLS SNI 和验证证书 |
+| [httpx HTTP transport](https://github.com/encode/httpx/blob/0.29.0/httpx/_transports/default.py) | 唯一私有适配点为 AsyncHTTPTransport._pool._network_backend；测试验证 dial IP、原域名 Host/SNI、证书验证和重绑定拒绝，升级版本需重验 |
+| [Nginx location](https://nginx.org/en/docs/http/ngx_http_core_module.html#location) / [proxy_pass](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_pass) | 精确支持的 original.* 正则；proxy_pass 不带 URI，保留路径与参数；说明正则顺序及 ^~ 的影响 |
+| [Nginx proxy_redirect](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_redirect) / [proxy_cache](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_cache) | 不改写 CDN Location、不缓存敏感响应；HLS 兼容仍只占用原文件入口 |
 
-真实隔离验证必须与 API 文档并用：文档列出字段，不等于承诺所有部署版本都实现相同的资源授权语义。测试以真实 Emby 4.9.1.80 与 4.10.3.0 为限定依据，两者均执行真实鉴权与撤销回归，未对其他版本做泛化声明。
+本版授权模型是需求变更后的“有效登录账号即可解析媒体”。旧版关于逐条媒体权限、唯一管理员、版本人工验收开关的设计说明不再适用于本版代码。真实 Emby 测试覆盖受限账号放行、无效凭证、注销后拒绝与 API Key 排除；不会用管理员元数据读取成功来证明用户 Token 有效。
+
+运行环境的原文件/媒体信息状态可能改变 Emby 返回的源集合；关联版本测试要求核实所属条目和路径。HLS 调试已发现客户端保留原 Emby URL 为分片基址的现象，新模式通过输出绝对 URI 规避该差异。客户端日志与旧签名均未纳入交付文件。

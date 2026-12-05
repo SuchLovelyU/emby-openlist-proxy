@@ -1,12 +1,10 @@
-"""Fail-closed redirect service. Never forwards video or caches authorization."""
+"""Account-authenticated redirects and optional manifest-only HLS compatibility."""
 import asyncio
 import hmac
-import ipaddress
 import json
 import logging
 import os
 import re
-import socket
 import stat
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -20,28 +18,8 @@ from fastapi.responses import JSONResponse, Response
 LOG = logging.getLogger("redirect")
 ID = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 PLAY = re.compile(r"/(?:emby/)?videos/([A-Za-z0-9_-]{1,128})/original\.([A-Za-z0-9]{1,12})\Z", re.I)
-AUDITED_VERSIONS = {"4.9.1.80", "4.10.3.0"}
-
-
-class Denied(Exception):
-    def __init__(self, code, status=403):
-        self.code, self.status = code, status
-
-
-def web_url(value):
-    try:
-        u = urlsplit(value)
-        if (value != value.strip() or u.scheme not in {"http", "https"} or not u.hostname or u.username or u.password
-                or u.fragment or " " in u.netloc or "\\" in value or any(ord(c) < 32 or ord(c) == 127 for c in value)):
-            raise ValueError()
-        _ = u.port
-        return u
-    except (ValueError, TypeError):
-        raise Denied("invalid_url") from None
-
-
-def origin(u):
-    return u.scheme.lower(), u.hostname.lower(), u.port or (443 if u.scheme == "https" else 80)
+from .security import Denied, web_url, origin, public_target
+from .hls import fetch_manifest, public_transport
 
 
 @dataclass
@@ -50,7 +28,7 @@ class Settings:
     openlist: str
     token: str
     origins: tuple
-    verified_version: str = ""
+    service_token: str = ""
     timeout: float = 8
     concurrency: int = 16
     queue_timeout: float = 0.2
@@ -58,14 +36,20 @@ class Settings:
     mappings: tuple = ()
     max_json: int = 1048576
     direct_verified: bool = False
+    hls_compat: bool = False
+    hls_max_bytes: int = 1048576
+    hls_max_references: int = 4096
+    hls_max_redirects: int = 3
 
     @classmethod
     def env(cls):
         try:
-            values = [os.environ[k].strip() for k in ("EMBY_URL", "OPENLIST_URL", "OPENLIST_TOKEN", "OPENLIST_ORIGINS")]
+            values = [os.environ[k].strip() for k in ("EMBY_URL", "OPENLIST_URL", "OPENLIST_TOKEN", "OPENLIST_ORIGINS", "EMBY_SERVICE_TOKEN")]
             if not all(values):
                 raise ValueError()
-            emby, ol, token, origins = values
+            emby, ol, token, origins, service_token = values
+            if any(any(ord(c) < 33 or ord(c) == 127 for c in secret) for secret in (token, service_token)):
+                raise ValueError()
             for base in (emby, ol):
                 if web_url(base).query:
                     raise ValueError()
@@ -82,7 +66,7 @@ class Settings:
                 if set(m) != {"emby", "local"} or not m["emby"] or not Path(m["local"]).is_absolute():
                     raise ValueError()
             s = cls(emby.rstrip("/"), ol.rstrip("/"), token, tuple(allowed),
-                    os.getenv("EMBY_AUTH_VERIFIED_VERSION", ""), float(os.getenv("UPSTREAM_TIMEOUT", "8")),
+                    service_token, float(os.getenv("UPSTREAM_TIMEOUT", "8")),
                     int(os.getenv("MAX_CONCURRENCY", "16")), float(os.getenv("QUEUE_TIMEOUT", "0.2")),
                     tuple(h.strip().lower() for h in os.getenv("DIRECT_HOST_ALLOWLIST", "").split(",") if h.strip()), tuple(mappings))
             if not (0 < s.timeout <= 120 and 1 <= s.concurrency <= 256 and 0 < s.queue_timeout <= 5):
@@ -91,6 +75,16 @@ class Settings:
             if flag not in {"true", "false"}:
                 raise ValueError()
             s.direct_verified = flag == "true"
+            flag = os.getenv("HLS_COMPAT_MODE", "false").lower()
+            if flag not in {"true", "false"}:
+                raise ValueError()
+            s.hls_compat = flag == "true"
+            s.hls_max_bytes = int(os.getenv("HLS_MAX_BYTES", "1048576"))
+            s.hls_max_references = int(os.getenv("HLS_MAX_REFERENCES", "4096"))
+            s.hls_max_redirects = int(os.getenv("HLS_MAX_REDIRECTS", "3"))
+            if not (1024 <= s.hls_max_bytes <= 4194304 and 1 <= s.hls_max_references <= 8192
+                    and 0 <= s.hls_max_redirects <= 5):
+                raise ValueError()
             return s
         except (KeyError, ValueError, TypeError, Denied):
             raise RuntimeError("配置无效：检查必填项、URL、数值范围、STRM_PATH_MAPPINGS；不输出配置值") from None
@@ -117,8 +111,8 @@ def credentials(request):
     if len(set(tokens)) != 1 or len(set(devices)) > 1:
         raise Denied("ambiguous_credentials", 401)
     device = devices[0] if devices else ""
-    if not ID.fullmatch(device):
-        raise Denied("device_id_required", 401)
+    if device and not ID.fullmatch(device):
+        raise Denied("invalid_device_id", 401)
     return tokens[0], device
 
 
@@ -183,25 +177,9 @@ def read_strm(path, mappings):
     raise Denied("strm_mapping_required", 422)
 
 
-async def public_target(value, allowlist):
-    u = web_url(value)
-    if u.scheme != "https":
-        raise Denied("direct_https_required", 502)
-    host = u.hostname.lower()
-    if allowlist and not any(host == h or (h.startswith("*.") and host.endswith(h[1:]) and host != h[2:]) for h in allowlist):
-        raise Denied("direct_host_not_allowed", 502)
-    try:
-        addresses = await asyncio.get_running_loop().getaddrinfo(host, u.port or 443, type=socket.SOCK_STREAM)
-    except OSError:
-        raise Denied("direct_dns_failed", 502) from None
-    if not addresses or any(not ipaddress.ip_address(a[4][0].split("%")[0]).is_global for a in addresses):
-        raise Denied("direct_address_not_public", 502)
-    return value
-
-
 class Service:
-    def __init__(self, settings, client):
-        self.s, self.client = settings, client
+    def __init__(self, settings, client, cdn=None):
+        self.s, self.client, self.cdn = settings, client, cdn
 
     async def api(self, method, base, endpoint, token, *, params=None, body=None, forbidden_is_none=False):
         try:
@@ -229,129 +207,96 @@ class Service:
 
     @staticmethod
     def complete_records(result):
-        # Both identity endpoints are bounded. Never infer uniqueness from a
-        # truncated page or from an undocumented/malformed response shape.
+        # Never exclude API keys using an incomplete or malformed key list.
         if not isinstance(result, dict):
-            raise Denied("administrator_identity_unavailable")
+            raise Denied("account_validation_unavailable", 503)
         rows, total = result.get("Items"), result.get("TotalRecordCount")
         if (not isinstance(rows, list) or type(total) is not int or not 0 <= total <= 256
                 or len(rows) != total or any(not isinstance(x, dict) for x in rows)):
-            raise Denied("administrator_identity_unavailable")
+            raise Denied("account_validation_unavailable", 503)
         return rows
 
-    async def identity(self, token, device):
-        # This is the CALLER's token, never a configured administrator key.
-        # Emby's Auth/Keys endpoint requires administrator authentication.
-        keys = await self.api("GET", self.s.emby, "/Auth/Keys", token,
-                              params={"StartIndex": 0, "Limit": 256}, forbidden_is_none=True)
-        if keys is not None:
-            records = self.complete_records(keys)
-            for record in records:
-                access = record.get("AccessToken")
-                if not isinstance(access, str) or not access or not access.isascii():
-                    raise Denied("administrator_identity_unavailable")
-                if hmac.compare_digest(access, token):
-                    raise Denied("service_key_not_user_token")
-            # Auth/Keys is an administrator-only capability proof, but service
-            # API keys have that capability too. The complete key list above
-            # excludes those. A complete user list with EXACTLY ONE admin then
-            # identifies the native admin user without trusting Session/UserId.
-            # A second authenticated request also rejects a key revoked during
-            # the first capability/list request. No identity result is cached.
-            result = await self.api("GET", self.s.emby, "/Users/Query", token,
-                                    params={"StartIndex": 0, "Limit": 256})
-            users = self.complete_records(result)
-            if not users or any(not isinstance(x.get("Policy"), dict)
-                                or type(x["Policy"].get("IsAdministrator")) is not bool
-                                or not isinstance(x.get("Id"), str) or not ID.fullmatch(x["Id"])
-                                for x in users):
-                raise Denied("administrator_identity_unavailable")
-            admins = [x["Id"] for x in users if x["Policy"]["IsAdministrator"]]
-            if len(admins) != 1:
-                raise Denied("administrator_identity_ambiguous")
-            return admins[0], True
+    async def validate_account(self, token):
+        # Emby validates the caller's live token. Service API keys are excluded
+        # with the configured server credential; no role or media policy checks.
+        if not self.s.service_token:
+            raise Denied("emby_service_token_required", 503)
+        keys = self.complete_records(await self.api(
+            "GET", self.s.emby, "/Auth/Keys", self.s.service_token,
+            params={"StartIndex": 0, "Limit": 256}))
 
-        # An explicit 403 from the admin-only endpoint takes the ordinary-user
-        # path. Invalid tokens (401), redirects and malformed responses never do.
+        def canonical(value):
+            if re.fullmatch(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+                return value.replace("-", "").lower()
+            return value
+
+        for key in keys:
+            access = key.get("AccessToken")
+            if not isinstance(access, str) or not access or not access.isascii():
+                raise Denied("account_validation_unavailable", 503)
+            if hmac.compare_digest(canonical(access), canonical(token)):
+                raise Denied("service_key_not_user_token", 401)
+        if hmac.compare_digest(token, self.s.service_token):
+            raise Denied("service_key_not_user_token", 401)
         sessions = await self.api("GET", self.s.emby, "/Sessions", token)
-        if (not isinstance(sessions, list) or not sessions
-                or any(not isinstance(x, dict) or not x.get("UserId") or x.get("AdditionalUsers") for x in sessions)):
-            raise Denied("identity_unavailable")
-        users = {x["UserId"] for x in sessions}
-        if (len(users) != 1 or not ID.fullmatch(next(iter(users)) or "")
-                or not any(x.get("DeviceId") == device for x in sessions)):
-            raise Denied("identity_unavailable")
-        return next(iter(users)), False
+        if not isinstance(sessions, list) or any(not isinstance(x, dict) for x in sessions):
+            raise Denied("account_validation_unavailable", 503)
 
     async def redirect(self, request, item):
-        token, device = credentials(request)
+        token, _ = credentials(request)
         s = self.s
-        if s.verified_version not in AUDITED_VERSIONS:
-            raise Denied("emby_authorization_not_verified", 503)
         if not s.direct_verified:
             raise Denied("openlist_direct_not_verified", 503)
-        info = await self.api("GET", s.emby, "/System/Info/Public", token)
-        if not isinstance(info, dict) or info.get("Version") != s.verified_version:
-            raise Denied("emby_version_not_verified", 503)
-        user, administrator = await self.identity(token, device)
-        profile = await self.api("GET", s.emby, f"/Users/{user}", token)
-        if not isinstance(profile, dict):
-            raise Denied("identity_unavailable")
-        policy = profile.get("Policy", {})
-        if profile.get("Id") != user or not isinstance(policy, dict):
-            raise Denied("identity_unavailable")
-        if policy.get("IsDisabled") is not False:
-            raise Denied("user_disabled_or_policy_unknown")
-        if policy.get("EnableMediaPlayback") is not True:
-            raise Denied("media_playback_not_allowed")
-        if policy.get("EnableRemoteAccess") is not True:
-            raise Denied("remote_access_not_allowed")
-        if (policy.get("IsAdministrator") is not administrator
-                or (not administrator and policy.get("EnableRemoteControlOfOtherUsers") is not False)):
-            raise Denied("identity_unavailable")
-        # These policies cannot be faithfully enforced after issuing a CDN URL.
-        # Do not reconstruct schedules, concurrency rules, plugin authentication,
-        # or untested parental/tag/subfolder access rules locally.
-        for field in ("AccessSchedules", "RestrictedFeatures", "BlockedTags", "IncludeTags", "BlockUnratedItems", "ExcludedSubFolders"):
-            if policy.get(field) != []:
-                raise Denied("unsupported_user_policy")
-        for field in ("SimultaneousStreamLimit", "RemoteClientBitrateLimit"):
-            if policy.get(field) != 0:
-                raise Denied("unsupported_user_policy")
-        if (policy.get("MaxParentalRating") is not None or
-                policy.get("AuthenticationProviderId") != "Emby.Server.Implementations.Library.DefaultAuthenticationProvider"):
-            raise Denied("unsupported_user_policy")
-        listing = await self.api("GET", s.emby, "/Items", token,
+        await self.validate_account(token)
+        listing = await self.api("GET", s.emby, "/Items", s.service_token,
                                  params={"Ids": item, "Recursive": "true", "Fields": "MediaSources,Path", "Limit": "2"})
         rows = listing.get("Items") if isinstance(listing, dict) else None
         if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict) or rows[0].get("Id") != item:
-            raise Denied("item_not_accessible")
+            raise Denied("item_not_found", 404)
         if rows[0].get("IsFolder") is not False:
             raise Denied("item_not_playable")
         values = [v for k, v in request.query_params.multi_items() if k.lower() == "mediasourceid"]
         if len(values) > 1 or (values and not ID.fullmatch(values[0])):
             raise Denied("invalid_media_source", 400)
         selected = values[0] if values else None
-        # Omit UserId: playback context must be derived from the caller's token.
-        playback = await self.api("POST", s.emby, f"/Items/{item}/PlaybackInfo", token,
-                                  body={"MediaSourceId": selected, "EnableDirectPlay": True, "EnableDirectStream": True,
-                                        "EnableTranscoding": False, "IsPlayback": True, "AutoOpenLiveStream": False})
+        # Metadata-only GET using the configured service credential. This
+        # deliberately bypasses user media/parental/playback policy by design.
+        playback = await self.api("GET", s.emby, f"/Items/{item}/PlaybackInfo", s.service_token)
         if not isinstance(playback, dict) or playback.get("ErrorCode"):
-            raise Denied("emby_playback_denied")
+            raise Denied("media_sources_unavailable", 422)
         sources = playback.get("MediaSources")
         if not isinstance(sources, list) or not sources or any(not isinstance(x, dict) for x in sources):
             raise Denied("media_sources_unavailable", 422)
-        matches = [x for x in sources if x.get("Id") == selected] if selected else sources
+        if selected:
+            matches = [x for x in sources if x.get("Id") == selected]
+        else:
+            matches = [x for x in sources if x.get("ItemId", item) == item]
+            if not matches and len(sources) == 1:
+                matches = sources
         if len(matches) != 1:
             raise Denied("media_source_mismatch")
         source = matches[0]
-        if not isinstance(source.get("Id"), str) or not ID.fullmatch(source["Id"]) or source.get("ItemId", item) != item:
+        if not isinstance(source.get("Id"), str) or not ID.fullmatch(source["Id"]):
             raise Denied("media_source_mismatch")
-        members = rows[0].get("MediaSources", [])
-        if not isinstance(members, list) or not any(isinstance(x, dict) and x.get("Id") == source.get("Id") for x in members):
+        owner = source.get("ItemId", item)
+        if not isinstance(owner, str) or not ID.fullmatch(owner):
             raise Denied("media_source_mismatch")
-        if ((source.get("SupportsDirectPlay") is not True and source.get("SupportsDirectStream") is not True)
-                or source.get("RequiresOpening") is True or source.get("RequiredHttpHeaders")):
+        if owner != item:
+            # Emby can return linked editions from other item IDs. Verify that
+            # source belongs to that owner rather than guessing from its ID.
+            listing = await self.api("GET", s.emby, "/Items", s.service_token,
+                                     params={"Ids": owner, "Recursive": "true",
+                                             "Fields": "MediaSources,Path", "Limit": "2"})
+            rows = listing.get("Items") if isinstance(listing, dict) else None
+            if (not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict)
+                    or rows[0].get("Id") != owner or rows[0].get("IsFolder") is not False):
+                raise Denied("media_source_mismatch")
+        members = rows[0].get("MediaSources")
+        if (not isinstance(members, list) or not any(isinstance(x, dict)
+                and x.get("Id") == source["Id"] and x.get("Path") == source.get("Path")
+                for x in members)):
+            raise Denied("media_source_mismatch")
+        if source.get("RequiresOpening") is True or source.get("RequiredHttpHeaders"):
             raise Denied("source_not_directly_playable", 422)
         path = source.get("Path")
         if not isinstance(path, str) or not path:
@@ -377,12 +322,12 @@ class Service:
             raise Denied("direct_url_missing", 502)
         if origin(web_url(raw)) in s.origins:
             raise Denied("openlist_returned_download_url", 502)
-        if any(secret in raw or secret in unquote(raw) for secret in (token, s.token)):
+        if any(secret in raw or secret in unquote(raw) for secret in (token, s.token, s.service_token)):
             raise Denied("credential_reflection", 502)
         return await asyncio.wait_for(public_target(raw, s.target_hosts), timeout=s.timeout)
 
 
-def create_app(settings=None, transport=None):
+def create_app(settings=None, transport=None, cdn_transport=None):
     @asynccontextmanager
     async def lifespan(app):
         config = settings or Settings.env()
@@ -392,9 +337,12 @@ def create_app(settings=None, transport=None):
         async with httpx.AsyncClient(timeout=config.timeout, follow_redirects=False, trust_env=False,
                                      limits=httpx.Limits(max_connections=config.concurrency, max_keepalive_connections=config.concurrency),
                                      transport=transport) as client:
-            app.state.service = Service(config, client)
-            app.state.slots = asyncio.Semaphore(config.concurrency)
-            yield
+            async with httpx.AsyncClient(
+                timeout=config.timeout, follow_redirects=False, trust_env=False,
+                transport=cdn_transport or public_transport(config)) as cdn:
+                app.state.service = Service(config, client, cdn)
+                app.state.slots = asyncio.Semaphore(config.concurrency)
+                yield
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.get("/healthz")
@@ -416,6 +364,17 @@ def create_app(settings=None, transport=None):
                 raise Denied("busy", 503) from None
             async with asyncio.timeout(service.s.timeout * 8):
                 target = await service.redirect(request, match[1])
+                if service.s.hls_compat and urlsplit(target).path.lower().endswith(".m3u8"):
+                    token, _ = credentials(request)
+                    async with asyncio.timeout(service.s.timeout):
+                        playlist = await fetch_manifest(
+                            service.cdn, target, service.s,
+                            (token, service.s.token, service.s.service_token))
+                    headers = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                               "Content-Length": str(len(playlist)),
+                               "X-Content-Type-Options": "nosniff"}
+                    return Response(b"" if request.method == "HEAD" else playlist,
+                                    media_type="application/vnd.apple.mpegurl", headers=headers)
             return Response(status_code=302, headers={"Location": str(httpx.URL(target)), "Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
         except (Denied, TimeoutError) as exc:
             code, status = (exc.code, exc.status) if isinstance(exc, Denied) else ("upstream_timeout", 504)
